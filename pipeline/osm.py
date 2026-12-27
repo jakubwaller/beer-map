@@ -7,17 +7,18 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 
-from .config import (OVERPASS_BACKOFF_S, OVERPASS_MAX_DATA_AGE_H, OVERPASS_QL,
-                     OVERPASS_RETRIES, OVERPASS_SLOT_WAIT_MAX_S,
-                     OVERPASS_STATUS_HOSTS, OVERPASS_TRIP_AFTER,
+from .config import (OVERPASS_BACKOFF_S, OVERPASS_MAX_DATA_AGE_H,
+                     OVERPASS_MIN_INTERVAL_S, OVERPASS_QL,
+                     OVERPASS_RATE_LIMIT_WAIT_S, OVERPASS_RETRIES,
+                     OVERPASS_SLOT_WAIT_MAX_S, OVERPASS_STATUS_HOSTS, OVERPASS_TRIP_AFTER,
                      OVERPASS_TRIP_COOLDOWN_S, OVERPASS_TRIP_MAX_S,
                      OVERPASS_URLS, SKIP_BRANDS, USER_AGENT)
 from .models import BrandEdge, Venue
 
-# Transient responses worth retrying: rate limiting (429), gateway/overload
-# (5xx), and the 406 the main balancer returns when its backends are saturated.
-# Anything else (e.g. 400 for a bad query) is our fault and no mirror will fix it.
-_RETRY_STATUS = {406, 429, 500, 502, 503, 504}
+# Transient responses worth retrying: rate limiting (429) and gateway/overload
+# (5xx). A 406 is a ban on our user agent and rests the host instead. Anything
+# else (e.g. 400 for a bad query) is our fault and no mirror will fix it.
+_RETRY_STATUS = {429, 500, 502, 503, 504}
 
 
 
@@ -114,7 +115,8 @@ def check_fresh(data: dict, url: str, now: datetime | None = None,
 
 # --- Circuit breaker ---------------------------------------------------------
 # Per host: when it may be contacted again (time.monotonic()), how many
-# queries in a row exhausted their retries on it, and how many times in a row
+# queries in a row exhausted their retries on it, the earliest time it gets the
+# next query (pacing; success does not clear it), and how many times in a row
 # it has been rested — the cool-down doubles with the latter. A resting host
 # is skipped without a single packet; when every configured host is resting,
 # fetch_overpass raises OverpassUnavailable at once and the caller can wait
@@ -135,7 +137,7 @@ def _host(url: str) -> str:
 
 
 def _state(url: str) -> dict:
-    return _breaker.setdefault(_host(url), {"until": 0.0, "strikes": 0, "trips": 0})
+    return _breaker.setdefault(_host(url), {"until": 0.0, "strikes": 0, "trips": 0, "next": 0.0})
 
 
 def is_tripped(url: str, now: float | None = None) -> bool:
@@ -187,7 +189,12 @@ def _fetch_once(url: str, ql: str) -> dict:
     resp = httpx.get(url, params={"data": ql}, headers={"User-Agent": USER_AGENT},
                      timeout=httpx.Timeout(read_timeout_s(ql), connect=15))
     resp.raise_for_status()
-    data = resp.json()
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        # An overloaded mirror answers HTTP 200 with an HTML/XML error page.
+        raise httpx.DecodingError(f"{url}: answer is not JSON",
+                                  request=resp.request) from exc
     # A query that blows its [timeout:...] budget still answers HTTP 200 — with
     # whatever elements it got around to computing and a remark admitting it.
     # Writing that through would silently hole the map.
@@ -200,8 +207,10 @@ def _fetch_once(url: str, ql: str) -> dict:
 
 def fetch_overpass(ql: str = OVERPASS_QL, urls=None, retries=None, backoff=None) -> dict:
     """Fetch from Overpass, trying each mirror in turn and retrying transient
-    failures (429/5xx/406, timeouts, transport errors) with exponential backoff.
-    A non-transient status (e.g. 400) raises at once — mirrors won't differ. A
+    failures (429/5xx, timeouts, transport errors, non-JSON bodies) with
+    exponential backoff, never querying a host sooner than its pacing allows.
+    A 406 rests the host at once. A non-transient status (e.g. 400) raises at
+    once — mirrors won't differ. A
     mirror answering from a stale database, or one that ran out of computation
     budget, is not retried but handed over to the next mirror. Only when every
     mirror is exhausted does the last error propagate."""
@@ -217,15 +226,24 @@ def fetch_overpass(ql: str = OVERPASS_QL, urls=None, retries=None, backoff=None)
             resting += 1
             continue
         for attempt in range(retries):
-            wait = slot_wait_s(url)
-            if wait:
+            st = _state(url)
+            wait = max(slot_wait_s(url), st["next"] - time.monotonic())
+            if wait > 0:
                 time.sleep(wait)
+            st["next"] = time.monotonic() + OVERPASS_MIN_INTERVAL_S
             try:
                 data = _fetch_once(url, ql)
             except httpx.HTTPStatusError as exc:
-                if exc.response.status_code not in _RETRY_STATUS:
-                    raise
+                status = exc.response.status_code
                 last_exc = exc
+                if status == 406:
+                    # Banned by hand; carrying on gets the IP banned too.
+                    _trip(url, _short(exc))
+                    break
+                if status not in _RETRY_STATUS:
+                    raise
+                if status == 429:
+                    st["next"] = time.monotonic() + OVERPASS_RATE_LIMIT_WAIT_S
             except (StaleMirror, OverpassRemark) as exc:
                 # Neither heals in five seconds: a frozen database will not
                 # thaw, and a query that exhausted the server's budget will

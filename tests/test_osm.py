@@ -89,7 +89,7 @@ def test_fetch_retries_transient_then_succeeds(monkeypatch):
 
 
 def test_fetch_falls_over_to_next_mirror(monkeypatch):
-    get, seen = _fake_get([406, 406, 200])
+    get, seen = _fake_get([504, 504, 200])
     monkeypatch.setattr(osm.httpx, "get", get)
     monkeypatch.setattr(osm.time, "sleep", lambda s: None)
     assert osm.fetch_overpass(urls=["http://m1", "http://m2"], retries=2, backoff=0) == {"elements": []}
@@ -309,3 +309,45 @@ def test_read_timeout_follows_query_budget():
     assert read_timeout_s("[out:json][timeout:300];node;out;") == 330
     assert read_timeout_s("[out:json][timeout:120];node;out;") == 150
     assert read_timeout_s("[out:json];node;out;") == 120
+
+
+def test_non_json_200_is_retried_struck_and_handed_on(monkeypatch):
+    seen = []
+
+    def get(url, **kwargs):
+        seen.append(url)
+        body = {"text": "<html>busy</html>"} if url == "http://m1" else {"json": {"elements": []}}
+        return httpx.Response(200, request=httpx.Request("GET", url), **body)
+
+    monkeypatch.setattr(osm.httpx, "get", get)
+    monkeypatch.setattr(osm.time, "sleep", lambda s: None)
+    assert osm.fetch_overpass("out;", urls=["http://m1", "http://m2"],
+                              retries=3, backoff=0) == {"elements": []}
+    assert seen == ["http://m1"] * 3 + ["http://m2"]
+    assert osm._state("http://m1")["strikes"] == 1
+
+
+def test_queries_to_one_host_are_paced_and_a_429_waits_longer(monkeypatch):
+    clock, starts = [1000.0], []
+    get, _ = _fake_get([200, 429, 200])
+
+    def timed(url, **kwargs):
+        starts.append(clock[0])
+        return get(url, **kwargs)
+
+    monkeypatch.setattr(osm.httpx, "get", timed)
+    monkeypatch.setattr(osm.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(osm.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+    for _ in range(2):
+        osm.fetch_overpass("out;", urls=["http://m1"], retries=2, backoff=0)
+    assert starts == [1000.0, 1020.0, 1050.0]
+
+
+def test_406_rests_the_host_at_once(monkeypatch):
+    get, seen = _fake_get([406, 200])
+    monkeypatch.setattr(osm.httpx, "get", get)
+    monkeypatch.setattr(osm.time, "sleep", lambda s: None)
+    assert osm.fetch_overpass("out;", urls=["http://m1", "http://m2"],
+                              retries=3, backoff=0) == {"elements": []}
+    assert seen == ["http://m1", "http://m2"]
+    assert osm.is_tripped("http://m1")

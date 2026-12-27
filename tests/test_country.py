@@ -1,3 +1,4 @@
+import httpx
 import pytest
 
 from pipeline import country, osm
@@ -132,3 +133,22 @@ def test_gives_up_after_three_rests_with_a_resume_hint(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="3 rests.*rerun with --resume"):
         sweep_country(db_path=str(tmp_path / "t.sqlite"),
                       bbox=(50.0, 14.0, 51.0, 15.0), fetch=fetch, sleep_s=0)
+
+
+def test_mirrors_answering_html_end_in_giving_up_not_endless_splits(tmp_path, monkeypatch):
+    clock, seen = [1000.0], []
+
+    def get(url, **kwargs):
+        seen.append(url)
+        return httpx.Response(200, text="<html>busy</html>",
+                              request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(osm.httpx, "get", get)
+    monkeypatch.setattr(osm.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(osm.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+    with pytest.raises(RuntimeError, match="giving up"):
+        sweep_country(db_path=str(tmp_path / "t.sqlite"), fetch=osm.fetch_overpass,
+                      sleep_s=0)
+    # 3 strikes x 3 attempts x 3 hosts, once at the start and once after each rest
+    queries = [u for u in seen if u.endswith("/interpreter")]
+    assert len(queries) <= 27 * (country.MAX_BREAKER_WAITS + 1)
