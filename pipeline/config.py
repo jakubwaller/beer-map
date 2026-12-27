@@ -6,7 +6,7 @@ import secrets
 USER_AGENT = "beer-map/0.1 (+https://beermap.jakubwaller.eu; contact: beermap@jakubwaller.eu)"
 OVERPASS_URL = os.environ.get("OVERPASS_URL", "https://overpass-api.de/api/interpreter")
 # Mirrors tried in order until one returns data — a single flaky/overloaded
-# instance (the 406/504 we saw the main balancer hand back under load) no longer
+# instance (the 504 we saw the main balancer hand back under load) no longer
 # fails the whole build. Override the whole list with a comma-separated
 # BEERMAP_OVERPASS_URLS.
 OVERPASS_URLS = [u.strip() for u in os.environ.get(
@@ -19,6 +19,12 @@ OVERPASS_URLS = [u.strip() for u in os.environ.get(
 ).split(",") if u.strip()]
 OVERPASS_RETRIES = int(os.environ.get("BEERMAP_OVERPASS_RETRIES", "3"))
 OVERPASS_BACKOFF_S = float(os.environ.get("BEERMAP_OVERPASS_BACKOFF_S", "2"))
+# Pacing per host. The servers ban automatically, and /api/status now always
+# reports free slots, so it no longer spaces us: one query per 20 s is the pace
+# the old two-slot limit enforced without bans. After a 429 the operator asks
+# for at least 30 s.
+OVERPASS_MIN_INTERVAL_S = float(os.environ.get("BEERMAP_OVERPASS_MIN_INTERVAL_S", "20"))
+OVERPASS_RATE_LIMIT_WAIT_S = float(os.environ.get("BEERMAP_OVERPASS_RATE_LIMIT_WAIT_S", "30"))
 # Circuit breaker (osm.py). Retries ride out a flapping host; they are the
 # wrong tool for one that has stopped talking to us — on 2026-08-23
 # overpass-api.de refused this host's IPv4 address at the TCP level for six
